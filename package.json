@@ -1,0 +1,27 @@
+{
+  "name": "agroservicio-el-triunfo-api",
+  "version": "2.1.0",
+  "description": "API REST completa para Agroservicio El Triunfo",
+  "main": "server.js",
+  "scripts": {
+    "start":          "node server.js",
+    "dev":            "nodemon server.js",
+    "setup":          "node setup.js",
+    "reset-password": "node reset-password.js",
+    "db:schema":      "psql -U postgres -d agroservicio_triunfo -f src/db/schema.sql"
+  },
+  "dependencies": {
+    "bcryptjs":           "^2.4.3",
+    "cors":               "^2.8.5",
+    "dotenv":             "^16.4.5",
+    "express":            "^4.19.2",
+    "express-rate-limit": "^7.3.1",
+    "helmet":             "^7.1.0",
+    "jsonwebtoken":       "^9.0.2",
+    "morgan":             "^1.10.0",
+    "pg":                 "^8.12.0"
+  },
+  "devDependencies": {
+    "nodemon": "^3.1.4"
+  }
+}
