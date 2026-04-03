@@ -117,7 +117,7 @@ app.get('/api/dashboard/kpis', auth, async (req,res) => {
       q(`SELECT COALESCE(SUM(p.precio_compra*i.stock_actual),0) v, COUNT(*) n FROM inventario i JOIN productos p ON p.id=i.producto_id WHERE p.activo=true`),
       q(`SELECT COUNT(*) c FROM clientes WHERE activo=true`),
       q(`SELECT COUNT(*) c FROM inventario i JOIN productos p ON p.id=i.producto_id WHERE i.stock_actual<=i.stock_minimo AND p.activo=true`),
-      q(`SELECT COALESCE(SUM(monto_total - COALESCE(monto_pagado,0)),0) s FROM cuentas_cobrar WHERE estado IN ('pendiente','parcial','vencida')`),
+      q(`SELECT COALESCE(SUM(saldo),0) s FROM cuentas_cobrar WHERE estado IN ('pendiente','parcial','vencida')`),
     ]);
     res.json({
       ventas_hoy: +vh.rows[0].t, ventas_hoy_count: +vh.rows[0].c,
@@ -289,7 +289,7 @@ app.get('/api/clientes', auth, async (req,res) => {
   try {
     const {rows}=await q(`
       SELECT c.*,COALESCE(SUM(v.total),0) total_compras,COUNT(v.id) num_pedidos,MAX(v.fecha) ultima_compra,
-             COALESCE((SELECT SUM(monto_total - COALESCE(monto_pagado,0)) FROM cuentas_cobrar cc WHERE cc.cliente_id=c.id AND cc.estado IN ('pendiente','parcial','vencida')),0) saldo_pendiente
+             COALESCE((SELECT SUM(saldo) FROM cuentas_cobrar cc WHERE cc.cliente_id=c.id AND cc.estado IN ('pendiente','parcial','vencida')),0) saldo_pendiente
       FROM clientes c LEFT JOIN ventas v ON v.cliente_id=c.id AND v.estado!='CANCEL'
       WHERE ${conds.join(' AND ')} GROUP BY c.id ORDER BY total_compras DESC LIMIT $${i++} OFFSET $${i++}`,
       [...params,+limit,(+page-1)*+limit]);
@@ -353,29 +353,15 @@ app.get('/api/ventas', auth, async (req,res) => {
 
 app.get('/api/ventas/:id', auth, async (req,res) => {
   try {
-    const {rows:vr}=await q(`
-      SELECT v.*,
-             c.nombre cliente_nombre, c.nit cliente_nit,
-             u.nombre vendedor, s.nombre sucursal_nombre
-      FROM ventas v
-      LEFT JOIN clientes c  ON c.id = v.cliente_id
-      LEFT JOIN usuarios u  ON u.id = v.usuario_id
-      LEFT JOIN sucursales s ON s.id = v.sucursal_id
-      WHERE v.id=$1`,[req.params.id]);
+    const {rows:vr}=await q(`SELECT v.*,c.nombre cn,c.nit,u.nombre vend,s.nombre suc FROM ventas v LEFT JOIN clientes c ON c.id=v.cliente_id LEFT JOIN usuarios u ON u.id=v.usuario_id LEFT JOIN sucursales s ON s.id=v.sucursal_id WHERE v.id=$1`,[req.params.id]);
     if (!vr.length) return res.status(404).json({error:'Venta no encontrada'});
-    const {rows:items}=await q(`
-      SELECT dv.*,
-             p.nombre producto_nombre, p.nombre pn,
-             p.codigo, p.unidad_medida
-      FROM detalle_ventas dv
-      JOIN productos p ON p.id=dv.producto_id
-      WHERE dv.venta_id=$1`,[req.params.id]);
-    res.json({...vr[0], items, detalles: items});
+    const {rows:items}=await q(`SELECT dv.*,p.nombre pn,p.codigo FROM detalle_ventas dv JOIN productos p ON p.id=dv.producto_id WHERE dv.venta_id=$1`,[req.params.id]);
+    res.json({...vr[0],items});
   } catch(e) { err(res,e); }
 });
 
 app.post('/api/ventas', auth, async (req,res) => {
-  const {cliente_id,sucursal_id,items,metodo_pago='efectivo',descuento=0,observaciones,aplica_iva=true}=req.body;
+  const {cliente_id,sucursal_id,items,metodo_pago='efectivo',descuento=0,observaciones}=req.body;
   if (!items?.length) return res.status(400).json({error:'Se requiere al menos un producto'});
   const cl=await pool.connect();
   try {
@@ -392,8 +378,7 @@ app.post('/api/ventas', auth, async (req,res) => {
       it.subt=it.precio*it.cantidad;
       sub+=it.subt;
     }
-    const iva = aplica_iva ? (sub-descuento)*0.12 : 0;
-    const total = sub - descuento + iva;
+    const iva=(sub-descuento)*0.12, total=sub-descuento+iva;
     const {rows:vr}=await cl.query(
       'INSERT INTO ventas (numero_factura,cliente_id,sucursal_id,usuario_id,subtotal,descuento,iva,total,metodo_pago,observaciones) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *',
       [num,cliente_id,sucursal_id,req.user.id,sub,descuento,iva,total,metodo_pago,observaciones]);
@@ -404,20 +389,11 @@ app.post('/api/ventas', auth, async (req,res) => {
       await cl.query("INSERT INTO movimientos_inventario (producto_id,tipo,cantidad,motivo,usuario_id) VALUES ($1,'salida',$2,$3,$4)",
         [it.producto_id,it.cantidad,'Venta '+num,req.user.id]);
     }
-    // ── CUENTAS POR COBRAR: se crea si metodo_pago es credito ──────────────
-    if (metodo_pago === 'credito') {
-      let dias = 30;
-      if (cliente_id) {
-        const r = await cl.query('SELECT dias_credito FROM clientes WHERE id=$1', [cliente_id]);
-        dias = r.rows[0]?.dias_credito || 30;
-      }
-      const vence = new Date();
-      vence.setDate(vence.getDate() + dias);
-      await cl.query(
-        `INSERT INTO cuentas_cobrar (venta_id, cliente_id, monto_total, monto_pagado, estado, fecha_vence)
-         VALUES ($1, $2, $3, 0, 'pendiente', $4)`,
-        [vr[0].id, cliente_id || null, total, vence.toISOString().split('T')[0]]
-      );
+    if (metodo_pago==='credito'&&cliente_id) {
+      const dias=(await q('SELECT dias_credito FROM clientes WHERE id=$1',[cliente_id])).rows[0]?.dias_credito||30;
+      const vence=new Date(); vence.setDate(vence.getDate()+dias);
+      await cl.query('INSERT INTO cuentas_cobrar (venta_id,cliente_id,monto_total,fecha_vence) VALUES ($1,$2,$3,$4)',
+        [vr[0].id,cliente_id,total,vence.toISOString().split('T')[0]]);
     }
     await cl.query('COMMIT');
     await logActivity('VENTA_CREADA',`Venta ${num} por Q${total}`,'ventas',vr[0].id,total,req.user.id);
@@ -440,7 +416,7 @@ app.patch('/api/ventas/:id/estado', auth, async (req,res) => {
         await cl.query("INSERT INTO movimientos_inventario (producto_id,tipo,cantidad,motivo,usuario_id) VALUES ($1,'entrada',$2,$3,$4)",
           [d.producto_id,d.cantidad,'Anulación '+rows[0].numero_factura,req.user.id]);
       }
-      await cl.query("UPDATE cuentas_cobrar SET estado='pagada', monto_pagado=monto_total, updated_at=NOW() WHERE venta_id=$1",[req.params.id]);
+      await cl.query("UPDATE cuentas_cobrar SET estado='pagada' WHERE venta_id=$1",[req.params.id]);
     }
     await cl.query('COMMIT');
     res.json(rows[0]);
@@ -557,58 +533,32 @@ app.patch('/api/compras/:id/recibir', auth, role('admin','supervisor','bodeguero
 // CUENTAS POR COBRAR
 // ════════════════════════════════════════════════════════════
 app.get('/api/cuentas-cobrar', auth, async (req,res) => {
-  const {estado, cliente_id} = req.query;
-  const conds = ['1=1'], params = []; let i = 1;
-  if (estado)     { conds.push(`cc.estado=$${i++}`);     params.push(estado); }
+  const {estado,cliente_id}=req.query;
+  const conds=['1=1'],params=[]; let i=1;
+  if (estado)     { conds.push(`cc.estado=$${i++}`); params.push(estado); }
   if (cliente_id) { conds.push(`cc.cliente_id=$${i++}`); params.push(+cliente_id); }
   try {
-    const {rows} = await q(`
-      SELECT
-        cc.*,
-        (cc.monto_total - COALESCE(cc.monto_pagado, 0)) AS saldo,
-        c.nombre  AS cliente_nombre,
-        v.numero_factura
-      FROM cuentas_cobrar cc
-      LEFT JOIN clientes c ON c.id = cc.cliente_id
-      JOIN  ventas v ON v.id = cc.venta_id
-      WHERE ${conds.join(' AND ')}
-      ORDER BY cc.fecha_vence ASC NULLS LAST
-    `, params);
+    const {rows}=await q(`SELECT cc.*,c.nombre cliente_nombre,v.numero_factura FROM cuentas_cobrar cc JOIN clientes c ON c.id=cc.cliente_id JOIN ventas v ON v.id=cc.venta_id WHERE ${conds.join(' AND ')} ORDER BY cc.fecha_vence ASC NULLS LAST`,params);
     res.json(rows);
-  } catch(e) { err(res, e); }
+  } catch(e) { err(res,e); }
 });
-
 app.post('/api/cuentas-cobrar/:id/pago', auth, async (req,res) => {
-  const {monto, metodo_pago='efectivo', referencia} = req.body;
-  if (!monto || monto <= 0) return res.status(400).json({error: 'Monto inválido'});
-  const cl = await pool.connect();
+  const {monto,metodo_pago='efectivo',referencia}=req.body;
+  if (!monto||monto<=0) return res.status(400).json({error:'Monto inválido'});
+  const cl=await pool.connect();
   try {
     await cl.query('BEGIN');
-    const {rows:cc} = await cl.query('SELECT * FROM cuentas_cobrar WHERE id=$1 FOR UPDATE', [req.params.id]);
+    const {rows:cc}=await cl.query('SELECT * FROM cuentas_cobrar WHERE id=$1 FOR UPDATE',[req.params.id]);
     if (!cc.length) throw new Error('Cuenta no encontrada');
-
-    const saldo_actual = Number(cc[0].monto_total) - Number(cc[0].monto_pagado ?? 0);
-    if (saldo_actual < monto) throw new Error('Monto supera el saldo pendiente');
-
-    const nuevo_pagado = Number(cc[0].monto_pagado ?? 0) + monto;
-    const nuevo_estado = nuevo_pagado >= Number(cc[0].monto_total) ? 'pagada'
-                       : nuevo_pagado > 0 ? 'parcial' : 'pendiente';
-
-    await cl.query(
-      'UPDATE cuentas_cobrar SET monto_pagado=$1, estado=$2, updated_at=NOW() WHERE id=$3',
-      [nuevo_pagado, nuevo_estado, req.params.id]
-    );
-    await cl.query(
-      'INSERT INTO pagos (cuenta_id, monto, metodo_pago, referencia, usuario_id) VALUES ($1,$2,$3,$4,$5)',
-      [req.params.id, monto, metodo_pago, referencia, req.user.id]
-    );
+    if (+cc[0].saldo<monto) throw new Error('Monto supera el saldo pendiente');
+    const nuevo_pagado=+cc[0].monto_pagado+monto;
+    const nuevo_estado=nuevo_pagado>=+cc[0].monto_total?'pagada':nuevo_pagado>0?'parcial':'pendiente';
+    await cl.query('UPDATE cuentas_cobrar SET monto_pagado=$1,estado=$2,updated_at=NOW() WHERE id=$3',[nuevo_pagado,nuevo_estado,req.params.id]);
+    await cl.query('INSERT INTO pagos (cuenta_id,monto,metodo_pago,referencia,usuario_id) VALUES ($1,$2,$3,$4,$5)',
+      [req.params.id,monto,metodo_pago,referencia,req.user.id]);
     await cl.query('COMMIT');
-    await logActivity('PAGO_REGISTRADO', `Abono Q${monto} a cuenta ${req.params.id}`, 'cuentas_cobrar', +req.params.id, monto, req.user.id);
-    res.json({message: 'Pago registrado', nuevo_estado, saldo: Number(cc[0].monto_total) - nuevo_pagado});
-  } catch(e) {
-    await cl.query('ROLLBACK');
-    err(res, e, e.message || 'Error registrando pago');
-  } finally { cl.release(); }
+    res.json({message:'Pago registrado',nuevo_estado,saldo:+cc[0].monto_total-nuevo_pagado});
+  } catch(e) { await cl.query('ROLLBACK'); err(res,e,e.message||'Error pago'); } finally { cl.release(); }
 });
 
 // ════════════════════════════════════════════════════════════
@@ -647,7 +597,7 @@ app.get('/api/configuracion', auth, async (req,res) => {
   res.json(rows);
 });
 app.put('/api/configuracion', auth, role('admin'), async (req,res) => {
-  const {config}=req.body;
+  const {config}=req.body; // [{clave, valor}]
   if (!Array.isArray(config)) return res.status(400).json({error:'config debe ser un arreglo'});
   try {
     for (const c of config)
