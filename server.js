@@ -104,6 +104,19 @@ app.put('/api/usuarios/:id', auth, role('admin'), async (req,res) => {
   } catch(e) { err(res,e); }
 });
 
+app.delete('/api/usuarios/:id', auth, role('admin'), async (req, res) => {
+  try {
+    if (+req.params.id === req.user.id)
+      return res.status(400).json({ error: 'No puedes eliminar tu propio usuario' });
+    const { rows } = await q(
+      'UPDATE usuarios SET activo=false, updated_at=NOW() WHERE id=$1 RETURNING id',
+      [req.params.id]
+    );
+    if (!rows.length) return res.status(404).json({ error: 'Usuario no encontrado' });
+    res.json({ message: 'Usuario desactivado' });
+  } catch (e) { err(res, e); }
+});
+
 // ════════════════════════════════════════════════════════════
 // DASHBOARD
 // ════════════════════════════════════════════════════════════
